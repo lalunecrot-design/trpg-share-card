@@ -77,9 +77,10 @@ def get_session(token, page_id):
     return notion(token, f'pages/{page_id}?{PROPERTY_SELECTION}')
 
 
-def requests(token, data_source):
-    filters = {'and': [{'property': REQUEST, 'checkbox': {'equals': True}},
-                       {'property': RESULT, 'url': {'is_empty': True}}]}
+def requests(token, data_source, *, include_published):
+    approved = {'property': REQUEST, 'checkbox': {'equals': True}}
+    filters = approved if include_published else {
+        'and': [approved, {'property': RESULT, 'url': {'is_empty': True}}]}
     body = {'filter': filters, 'page_size': 25}
     cursor = None
     while True:
@@ -97,6 +98,10 @@ def requests(token, data_source):
         cursor = next_cursor
 
 
+def card_url(page_id):
+    return SITE if page_id == FIRST_CARD else f'{SITE}cards/{page_id}/'
+
+
 def validate(page, data_source, *, expected_id=None):
     try:
         page_id = uuid.UUID(page['id']).hex
@@ -107,6 +112,7 @@ def validate(page, data_source, *, expected_id=None):
         files = props[IMAGE]['files']
         source = urllib.parse.urlsplit(files[0]['file']['url']) if len(files) == 1 else None
         parent = page['parent']
+        share_url = props[RESULT]['url']
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     if (page.get('object') != 'page' or page.get('archived') or page.get('in_trash')
@@ -114,7 +120,8 @@ def validate(page, data_source, *, expected_id=None):
             or (expected_id is not None and page_id != expected_id)
             or (page_id == FIRST_CARD and title != FIRST_TITLE)
             or props.get(REQUEST, {}).get('checkbox') is not True
-            or props.get(RESULT, {}).get('type') != 'url' or props[RESULT].get('url') is not None
+            or props[RESULT].get('type') != 'url'
+            or (share_url is not None and (share_url != card_url(page_id) or not page.get('public_url')))
             or not title or len(title) > 120
             or any(ord(character) < 32 for character in title)
             or not page.get('last_edited_time')
@@ -124,12 +131,12 @@ def validate(page, data_source, *, expected_id=None):
         return None
     return {'id': page_id, 'title': title, 'destination': dest.geturl(),
             'image_url': source.geturl(), 'image_path': source.path,
-            'last_edit': page['last_edited_time']}
+            'last_edit': page['last_edited_time'], 'published': share_url is not None}
 
 
 def same_request(first, current):
     return current is not None and all(first[field] == current[field] for field in (
-        'id', 'title', 'destination', 'image_path', 'last_edit'))
+        'id', 'title', 'destination', 'image_path', 'last_edit', 'published'))
 
 
 def render(request):
@@ -185,15 +192,23 @@ def board_jpeg(raw):
         raise ValueError('unsupported board image') from None
 
 
+def versioned_board_url(url, jpg):
+    return f'{url}board.jpg?v={hashlib.sha256(jpg).hexdigest()[:16]}'
+
+
 def already_live(folder, url):
+    expected_html = (folder / 'index.html').read_bytes()
+    expected_image = (folder / 'board.jpg').read_bytes()
+    board_url = versioned_board_url(url, expected_image)
+    if board_url.encode('ascii') not in expected_html:
+        board_url = url + 'board.jpg'
     try:
         published_html, html_type = read(url, limit=65_536)
-        published_image, image_type = read(url + 'board.jpg', limit=2_000_000)
+        published_image, image_type = read(board_url, limit=2_000_000)
     except Unavailable:
         return False
     return (html_type == 'text/html' and image_type == 'image/jpeg'
-            and published_html == (folder / 'index.html').read_bytes()
-            and published_image == (folder / 'board.jpg').read_bytes())
+            and published_html == expected_html and published_image == expected_image)
 
 
 def first_card_matches(root, request):
@@ -202,18 +217,79 @@ def first_card_matches(root, request):
             and request['destination'].encode('utf-8') in (root / 'index.html').read_bytes())
 
 
+def download_board(request):
+    raw, mime = read(request['image_url'], limit=IMAGE_LIMIT)
+    if mime not in ('image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'):
+        raise ValueError('unsupported image content type')
+    return board_jpeg(raw)
+
+
+def card_files(folder):
+    return (folder.is_dir() and not folder.is_symlink()
+            and all((folder / name).is_file() and not (folder / name).is_symlink()
+                    for name in ('index.html', 'board.jpg')))
+
+
+def refresh_board(token, data_source, root, request):
+    page_id = request['id']
+    url = card_url(page_id)
+    target = root / 'cards' / page_id
+    folder = root if page_id == FIRST_CARD and not target.exists() else target
+    if not card_files(folder):
+        raise ValueError('published card files are missing')
+    if folder == root and first_card_matches(root, request):
+        return False
+    before_html = (folder / 'index.html').read_bytes()
+    before_image = (folder / 'board.jpg').read_bytes()
+    if html.escape(request['destination']).encode('utf-8') not in before_html:
+        raise ValueError('published card destination changed')
+    jpg = download_board(request)
+    if jpg == before_image:
+        if already_live(folder, url):
+            return False
+        current = validate(get_session(token, page_id), data_source, expected_id=page_id)
+        if not same_request(request, current):
+            raise ValueError('Notion request changed before deployment')
+        return True
+
+    # Preserve the page URL and its existing title, description and destination.
+    board_ref = re.escape((url + 'board.jpg').encode('ascii')) + rb'(?:\?v=[0-9a-f]{16})?(?=")'
+    updated_html = before_html
+    for tag in (b'property="og:image"', b'name="twitter:image"'):
+        prefix = b'<meta ' + tag + b' content="'
+        replacement = prefix + versioned_board_url(url, jpg).encode('ascii')
+        updated_html, count = re.subn(re.escape(prefix) + board_ref, replacement, updated_html)
+        if count != 1:
+            raise ValueError('published card image metadata is unexpected')
+    current = validate(get_session(token, page_id), data_source, expected_id=page_id)
+    if not same_request(request, current):
+        raise ValueError('Notion request changed before update')
+    target.mkdir(parents=True, exist_ok=True)
+    (target / 'board.jpg').write_bytes(jpg)
+    (target / 'index.html').write_bytes(updated_html)
+    return True
+
+
 def collect(token, data_source, root, *, create=True):
     pending = []
     held = 0
     needs_deploy = False
     if token:
-        for row in requests(token, data_source):
+        for row in requests(token, data_source, include_published=create):
             request = validate(row, data_source)
             if request is None:
                 held += 1
                 continue
+            if request['published']:
+                if create:
+                    try:
+                        needs_deploy |= refresh_board(token, data_source, root, request)
+                    except (Unavailable, ValueError):
+                        held += 1
+                continue
             if request['id'] == FIRST_CARD:
-                if first_card_matches(root, request) and already_live(root, SITE):
+                if (not (root / 'cards' / FIRST_CARD).exists()
+                        and first_card_matches(root, request) and already_live(root, SITE)):
                     pending.append({'id': FIRST_CARD, 'last_edit': request['last_edit'],
                                     'sha256': FIRST_BOARD_SHA})
                 else:
@@ -223,10 +299,7 @@ def collect(token, data_source, root, *, create=True):
             if not create and not folder.exists():
                 continue
             try:
-                raw, mime = read(request['image_url'], limit=IMAGE_LIMIT)
-                if mime not in ('image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'):
-                    raise ValueError('unsupported image content type')
-                jpg = board_jpeg(raw)
+                jpg = download_board(request)
             except (Unavailable, OSError, ValueError):
                 held += 1
                 continue
@@ -268,7 +341,7 @@ def confirm(token, data_source, root, pending):
         if not already_live(folder, url):
             continue
         current = validate(get_session(token, page_id), data_source, expected_id=page_id)
-        if not current or current['last_edit'] != receipt['last_edit']:
+        if not current or current['published'] or current['last_edit'] != receipt['last_edit']:
             continue
         if page_id == FIRST_CARD and not first_card_matches(root, current):
             continue
@@ -288,13 +361,19 @@ def confirm(token, data_source, root, pending):
 
 def bundle(root, target):
     target.mkdir()
+    original_update = root / 'cards' / FIRST_CARD
+    original = original_update if original_update.exists() else root
+    if not card_files(original):
+        raise ValueError('invalid original card files')
     for name in ('index.html', 'board.jpg'):
-        shutil.copyfile(root / name, target / name)
+        shutil.copyfile(original / name, target / name)
     if not (root / 'cards').exists():
         return
     for entry in sorted((root / 'cards').iterdir()):
         if entry.is_symlink() or not entry.is_dir() or not re.fullmatch(r'[0-9a-f]{32}', entry.name):
             raise ValueError('unexpected card path')
+        if entry == original_update:
+            continue
         directory = target / 'cards' / entry.name
         directory.mkdir(parents=True)
         for name in ('index.html', 'board.jpg'):
