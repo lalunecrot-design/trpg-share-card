@@ -202,7 +202,7 @@ def first_card_matches(root, request):
             and request['destination'].encode('utf-8') in (root / 'index.html').read_bytes())
 
 
-def collect(token, data_source, root):
+def collect(token, data_source, root, *, create=True):
     pending = []
     held = 0
     needs_deploy = False
@@ -219,6 +219,9 @@ def collect(token, data_source, root):
                 else:
                     held += 1
                 continue
+            folder = root / 'cards' / request['id']
+            if not create and not folder.exists():
+                continue
             try:
                 raw, mime = read(request['image_url'], limit=IMAGE_LIMIT)
                 if mime not in ('image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'):
@@ -229,7 +232,6 @@ def collect(token, data_source, root):
                 continue
             page_id = request['id']
             planned_html = render(request)
-            folder = root / 'cards' / page_id
             if folder.exists() and any(
                 not (folder / name).is_file() or (folder / name).read_bytes() != content
                 for name, content in (('index.html', planned_html), ('board.jpg', jpg))
@@ -319,6 +321,10 @@ def main():
         pending = json.loads(manifest.read_text(encoding='utf-8'))
         confirmed = confirm(token, data_source, root, pending) if pending and token else 0
         print(f'Notion URL書戻し確認 {confirmed}/{len(pending)} 件')
+    elif sys.argv[1] == 'confirm-live':
+        pending, held, _ = collect(token, data_source, root, create=False)
+        confirmed = confirm(token, data_source, root, pending) if pending and token else 0
+        print(f'Notion URL書戻し確認 {confirmed}/{len(pending)} 件、保留 {held} 件')
     else:
         raise ValueError('unknown command')
 
