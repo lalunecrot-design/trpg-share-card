@@ -1,0 +1,72 @@
+name: Publish Notion share cards
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      redeploy:
+        description: Deploy the current Pages files, including the original card
+        type: boolean
+        default: false
+
+concurrency:
+  group: trpg-share-card-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'lalunecrot-design/trpg-share-card' && github.ref == 'refs/heads/main' && (vars.NOTION_CARD_ENABLED == 'true' || inputs.redeploy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install image processor
+        if: vars.NOTION_CARD_ENABLED == 'true'
+        run: >-
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: Pillow==13.0.0
+      - name: Prepare approved cards
+        id: prepare
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_CARD_ENABLED == 'true' && secrets.NOTION_CARD_TOKEN || '' }}
+          NOTION_DATA_SOURCE_ID: ${{ vars.NOTION_CARD_DATA_SOURCE_ID }}
+          ISSUING_ENABLED: ${{ vars.NOTION_CARD_ENABLED }}
+        run: |
+          if [ "$ISSUING_ENABLED" = true ] && [ -z "$NOTION_TOKEN" ]; then
+            echo 'Notion接続が未設定です。'
+            exit 1
+          fi
+          python3 .github/scripts/notion_cards.py collect
+      - name: Preserve generated card files
+        if: steps.prepare.outputs.deploy == 'true'
+        run: |
+          git add -- cards/
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Publish approved Session cards'
+            git push origin HEAD:main
+          fi
+      - name: Bundle public cards only
+        if: steps.prepare.outputs.deploy == 'true' || inputs.redeploy
+        run: python3 .github/scripts/notion_cards.py bundle
+      - name: Upload Pages artifact
+        if: steps.prepare.outputs.deploy == 'true' || inputs.redeploy
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/notion-card-site
+      - name: Deploy Pages
+        if: steps.prepare.outputs.deploy == 'true' || inputs.redeploy
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify deployed files and return URLs to Notion
+        if: vars.NOTION_CARD_ENABLED == 'true'
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_CARD_TOKEN }}
+          NOTION_DATA_SOURCE_ID: ${{ vars.NOTION_CARD_DATA_SOURCE_ID }}
+        run: python3 .github/scripts/notion_cards.py confirm
