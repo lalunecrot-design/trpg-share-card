@@ -176,7 +176,7 @@ def render(request):
 def board_jpeg(raw):
     from PIL import Image, ImageOps
 
-    Image.MAX_IMAGE_PIXELS = 18_000_000
+    Image.MAX_IMAGE_PIXELS = 36_000_000
     try:
         with Image.open(io.BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as original:
             if original.width * original.height > Image.MAX_IMAGE_PIXELS or getattr(original, 'is_animated', False):
